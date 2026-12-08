@@ -160,7 +160,7 @@ static func writeDescription(_ value: String, to urls: [URL]) -> WriteResult {
 
 | Operation | Command |
 |---|---|
-| Read (full batch) | `exiftool -json -DateTimeOriginal -QuickTime:CreationDate -CreateDate -ModifyDate -FileModifyDate -Description -ImageDescription -Caption-Abstract -Subject -Keywords -LastKeywordXMP -Duration -ImageWidth -ImageHeight -Make -Model -FileType -FileTypeExtension <files...>` |
+| Read (full batch) | `exiftool -json <tags in readAllTags> <files...>` — canonical tag list lives in `readAllTags` (`ExifToolService+ReadWrite.swift`), the sole source of truth. Do not copy the full list into docs; it drifts. Vendor-specific tag-name quirks: see `Documentation/TAG-REFERENCE.md` |
 | Read (date only) | `exiftool -json -DateTimeOriginal <files...>` |
 | Write (date batch, images) | `exiftool -overwrite_original -EXIF:DateTimeOriginal="<value>" -CreateDate="<value>" -ModifyDate="<value>" -OffsetTime= -OffsetTimeOriginal= -OffsetTimeDigitized= <files...>` |
 | Write (date batch, QuickTime videos) | `exiftool -overwrite_original -QuickTime:CreationDate="<value>" -CreateDate="<value>" -ModifyDate="<value>" -MediaCreateDate="<value>" -MediaModifyDate="<value>" -TrackCreateDate="<value>" -TrackModifyDate="<value>" -DateTimeOriginal="<value>" <files...>` |
@@ -195,7 +195,7 @@ The static property `exifToolPath` is resolved once at startup by checking:
 This is intentionally more robust than a simple `which exiftool` probe because Xcode can launch the app without the same shell PATH you have in Terminal. If not found, `missingToolError` returns a descriptive message and all read/write operations return nil/failure.
 
 ### Full Metadata Batch Read
-`ExifToolService.readAllMetadata(from:)` processes all files in a single process invocation, reading 19 tags via the `readAllTags` static let (including `FileModifyDate` for the filesystem fallback, `Make`/`Model` for camera metadata, and `FileType`/`FileTypeExtension` for extension-mismatch detection). Returns `FileMetadata` with a `dateSource: DateSource?` field indicating which tag provided the `dateTimeOriginal` value (`.dateTimeOriginal`, `.createDate`, or `.fileModifyDate`). Includes video-specific fields: Duration, ImageWidth, ImageHeight, camera fields: cameraMake, cameraModel, and file-type fields: fileType, fileTypeExtension.
+`ExifToolService.readAllMetadata(from:)` processes all files in a single process invocation, reading the canonical tag set via the `readAllTags` static let in `ExifToolService+ReadWrite.swift` (sole source of truth for requested tags — do not enumerate the list or a count in docs; both go stale. Includes `FileModifyDate` for the filesystem fallback, `Make`/`Model` and their fallbacks for camera metadata, and `FileType`/`FileTypeExtension` for extension-mismatch detection). Returns `FileMetadata` with a `dateSource: DateSource?` field indicating which tag provided the `dateTimeOriginal` value (`.dateTimeOriginal`, `.createDate`, or `.fileModifyDate`). Includes video-specific fields: Duration, ImageWidth, ImageHeight, camera fields: cameraMake, cameraModel, and file-type fields: fileType, fileTypeExtension.
 
 ### ReadOnlyMetadata Struct
 Read-only fields are grouped into `ReadOnlyMetadata` struct in `ImageFile.swift`:
@@ -208,7 +208,7 @@ Read-only fields are grouped into `ReadOnlyMetadata` struct in `ImageFile.swift`
 The file table uses a cached `sortedFiles` property in the ViewModel. Bulk edit methods (`applyBulkEditDescription`, `applyBulkSet`, `applyBulkOffset`, `copyDateFieldToDateTimeOriginal`) call `invalidateSort()` after modifying file values to trigger a table refresh. The `FileTableView.body` reads `viewModel.sortedFiles` so SwiftUI observes `_sortVersion` changes and re-invokes `updateNSView` → `tableView.reloadData()`.
 
 ### Camera Metadata
-Camera Make and Model are read-only fields read from ExifTool's `-Make` and `-Model` tags during the full metadata batch read. They are stored in `ImageFile.readOnly.cameraMake` and `ImageFile.readOnly.cameraModel`. In the table, the "Camera" column displays the camera model name (most identifiable), with the full `Make Model` shown in a tooltip. The preview panel shows both fields as separate read-only rows with SF icons (`camera` and `camera.viewfinder`). A `.camera` sort key sorts files by model name alphabetically.
+Camera Make and Model are read-only fields read from ExifTool's `-Make` and `-Model` tags during the full metadata batch read, with fallbacks to `QuickTime:Make`/`QuickTime:Model` (iPhone MOV/MP4) and `QuickTime:AndroidMake`/`QuickTime:AndroidModel` (Pixel/Android MP4s, e.g. Google / Pixel 6). They are stored in `ImageFile.readOnly.cameraMake` and `ImageFile.readOnly.cameraModel`. In the table, the "Camera" column displays the camera model name (most identifiable), with the full `Make Model` shown in a tooltip. The preview panel shows both fields as separate read-only rows with SF icons (`camera` and `camera.viewfinder`). A `.camera` sort key sorts files by model name alphabetically. Vendor-specific tag-name variations (and other per-source quirks) are recorded in `Documentation/TAG-REFERENCE.md` — check there before adding a new tag fallback, and add an entry there when you find a new quirk.
 
 ### Extension Mismatch Detection
 ExifShell detects files whose actual content type (detected by ExifTool) doesn't match their filename suffix. Common case: HEIC files that are actually JPEGs — the filename ends in `.heic` but ExifTool reports `FileType: JPEG` / `FileTypeExtension: jpg`.
@@ -230,7 +230,7 @@ Media type is determined from file extension:
 
 ### FullExifToolOutput Decoder Architecture
 `FullExifToolOutput` uses a two-part decoding strategy:
-- **`Core` struct**: Auto-synthesised `Decodable` for simple string fields (15 fields: sourceFile, dates, description, camera, fileType, fileTypeExtension)
+- **`Core` struct**: Auto-synthesised `Decodable` for simple string fields (field list lives in the `Core` struct in code — do not enumerate a count here)
 - **Flexible property wrappers**: `@FlexibleStringArray` (String-or-[String]), `@FlexibleDuration` (String-or-Double seconds), `@FlexibleString` (String-or-Int)
 - Missing optional fields are decoded with `decodeIfPresent` so a file that lacks `Subject`, `Keywords`, `Duration`, `ImageWidth`, or `ImageHeight` does not cause the whole batch read to fail
 - This eliminates ~50 lines of manual decoding boilerplate while staying resilient to ExifTool output variations

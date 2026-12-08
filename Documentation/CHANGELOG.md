@@ -1,6 +1,6 @@
 # ExifShell — Change Log
 
-Brief, concise record of changes made to ExifShell. Append a few lines at the end of each session.
+Brief, concise record of changes made to ExifShell. Add a new entry at the top (newest first, directly under the header separator) at the end of each session — do not append at the bottom of the file.
 
 Format:
 ```
@@ -15,6 +15,17 @@ Format:
 
 ---
 
+
+## [2026-12-09] — Pixel MP4 Camera Field
+
+### Fixed
+- `ExifToolService+ReadWrite.swift`: Pixel/Android MP4s store the camera in QuickTime `AndroidMake`/`AndroidModel` (e.g. Google / Pixel 6), not `Make`/`Model` or `QuickTime:Make`/`Model` — so the Camera column and PreviewPanel camera rows were blank for Pixel videos. `readAllMetadata` now also requests `-QuickTime:AndroidMake`/`-QuickTime:AndroidModel` and falls back `Make ?? QuickTime:Make ?? AndroidMake` (same for Model). Verified against `2026_01_23_1019_000_PXL.mp4` plus sibling `*_PXL.mp4` files; `*_MSG.mp4` files carry no camera tags at all and correctly remain blank.
+
+### Changed
+- Documentation de-duplication: removed stale tag counts and the copied full-batch read command from `README.md` and `Documentation/AGENTS.md` — both now point to `readAllTags` in `ExifToolService+ReadWrite.swift` as the sole source of truth for requested tags. `.clinerules` reduced to a stub pointing at `Documentation/AGENTS.md` (canonical). Changelog header clarified: new entries go at the top, newest first.
+- `Documentation/TAG-REFERENCE.md` (new): per-source tag-name/location quirks (Pixel MP4 `AndroidMake/Model`, iPhone `QuickTime:Make/Model`, HEIC `XMP-dc:Description`, Pixel Motion Photo `GCamera`, QuickTime `CreationDate`, tag-less re-encoded MP4s), with how-to-extend guidance. `AGENTS.md` Camera Metadata section points to it.
+
+---
 
 ## [2026-11-26] — Decision Log & Pixel Motion Photo Review
 

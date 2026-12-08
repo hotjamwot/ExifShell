@@ -133,7 +133,7 @@ by grouping files with identical values into a single ExifTool process call.
 
 ### Batch ExifTool Reads
 
-When you drop files, the app processes **all files in a single ExifTool invocation** reading 16 metadata tags at once (including Camera Make/Model), rather than spawning one process per file. For 100+ files this is ~50–100× faster than the naive approach.
+When you drop files, the app processes **all files in a single ExifTool invocation**, reading the full canonical tag set (`readAllTags` in `ExifShell/ExifShell/Services/ExifToolService+ReadWrite.swift` — the sole source of truth for requested tags; not enumerated here so it cannot go stale), rather than spawning one process per file. For 100+ files this is ~50–100× faster than the naive approach.
 
 ### ExifTool Path Resolution
 

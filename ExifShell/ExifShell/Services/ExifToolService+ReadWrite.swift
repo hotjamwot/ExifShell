@@ -125,6 +125,11 @@ extension ExifToolService {
             let cameraModel: String?
             let quickTimeMake: String?
             let quickTimeModel: String?
+            /// Pixel/Android MP4s store the camera in QuickTime UDTA keys
+            /// `AndroidMake`/`AndroidModel` instead of `Make`/`Model` or
+            /// `QuickTime:Make`/`Model` (e.g. Google / Pixel 6).
+            let androidMake: String?
+            let androidModel: String?
             let fileType: String?
             let fileTypeExtension: String?
 
@@ -143,6 +148,8 @@ extension ExifToolService {
                 case cameraModel = "Model"
                 case quickTimeMake = "QuickTime:Make"
                 case quickTimeModel = "QuickTime:Model"
+                case androidMake = "AndroidMake"
+                case androidModel = "AndroidModel"
                 case fileType = "FileType"
                 case fileTypeExtension = "FileTypeExtension"
             }
@@ -336,6 +343,8 @@ extension ExifToolService {
         "-Model",
         "-QuickTime:Make",
         "-QuickTime:Model",
+        "-QuickTime:AndroidMake",
+        "-QuickTime:AndroidModel",
         "-FileType",
         "-FileTypeExtension"
     ]
@@ -403,8 +412,8 @@ extension ExifToolService {
                 imageHeight: entry.imageHeight,
                 fileModifyDate: entry.core.fileModifyDate,
                 dateSource: dateSource,
-                cameraMake: entry.core.cameraMake ?? entry.core.quickTimeMake,
-                cameraModel: entry.core.cameraModel ?? entry.core.quickTimeModel,
+                cameraMake: entry.core.cameraMake ?? entry.core.quickTimeMake ?? entry.core.androidMake,
+                cameraModel: entry.core.cameraModel ?? entry.core.quickTimeModel ?? entry.core.androidModel,
                 fileType: entry.core.fileType,
                 fileTypeExtension: entry.core.fileTypeExtension
             )
