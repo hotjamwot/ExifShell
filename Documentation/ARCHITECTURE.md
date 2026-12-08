@@ -100,7 +100,7 @@ ExifShell/ExifShell/
 
 ### ImageFile (Model)
 - `@Observable` class (not struct) — SwiftUI observes changes automatically.
-- Holds the file URL, filename, and an `NSImage` thumbnail.
+- Holds the file URL, filename, and a lazily generated `NSImage` thumbnail (nil until the file is selected in PreviewPanel; `thumbnailAttempted` distinguishes not-yet-loaded from failed).
 - **Editable fields with dirty tracking:**
   - `dateTimeOriginal` — `didSet` compares against `originalDateTimeOriginal`, auto-flags `isDirty`.
   - `description` — `didSet` compares against `originalDescription`, auto-flags `isDirty`.
@@ -116,7 +116,7 @@ ExifShell/ExifShell/
 
 ### ExifToolService (Service Layer — Core)
 - **Path resolution:** Locates `exiftool` at static init time by checking common paths (`/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, `/opt/local/bin`) and falling back to `which exiftool`. This ensures the app works from Terminal, Xcode, or a bundled `.app` regardless of PATH.
-- **Read (full batch):** `readAllMetadata(from:)` — calls `exiftool -json -DateTimeOriginal -QuickTime:CreationDate -CreateDate -ModifyDate -FileModifyDate -Description -ImageDescription -Caption-Abstract -Subject -Keywords -LastKeywordXMP -Duration -ImageWidth -ImageHeight -Make -Model -FileType -FileTypeExtension <files...>` once for all files, decodes JSON, returns `[URL: FileMetadata]`. The `FileMetadata` struct includes a `dateSource: DateSource?` field that tracks whether `dateTimeOriginal` came from the embedded tag, `CreateDate`, or the filesystem `FileModifyDate`.
+- **Read (full batch):** `readAllMetadata(from:)` — calls `exiftool -json <readAllTags> <files...>` (canonical tag list lives in `readAllTags` in `ExifToolService+ReadWrite.swift`, the sole source of truth — not copied here), decodes JSON, returns `[URL: FileMetadata]`. The `FileMetadata` struct includes a `dateSource: DateSource?` field that tracks whether `dateTimeOriginal` came from the embedded tag, `CreateDate`, or the filesystem `FileModifyDate`, and a `readFailed` flag that is true only for failed-chunk sentinels (callers must not apply those over real data).
 - **Read (date only batch):** `readDateTimeOriginal(from:)` — legacy method, same pattern but only reads DateTimeOriginal.
 - **Write (date):** Splits images/videos via `splitByMediaType`. Images get `-EXIF:DateTimeOriginal=`, `-CreateDate=`, `-ModifyDate=`, and cleared offset tags. QuickTime videos get `-QuickTime:CreationDate=`, `-CreateDate=`, `-ModifyDate=`, `-DateTimeOriginal=`. Other videos get generic `-DateTimeOriginal=`, `-CreateDate=`, `-ModifyDate=`.
 - **Write (description):** Calls `exiftool -overwrite_original -Description="<value>" -ImageDescription="<value>" -Caption-Abstract="<value>" <files...>` for images. Videos only get `-Description=`.
@@ -179,7 +179,7 @@ ExifShell/ExifShell/
 
 ### PreviewPanel
 - Wrapped in `ScrollView` to accommodate all metadata.
-- Shows thumbnail (loaded via `NSImage(contentsOf:)`).
+- Shows the lazy thumbnail (`ImageFile.makeThumbnail`: ImageIO downscale for images, AVAssetImageGenerator first frame for videos, 720px max dimension; generated on selection via `.task(id:)` → `viewModel.loadThumbnailForSelected()`).
 - **Extension Mismatch banner:** When the selected file's actual content type doesn't match its filename suffix, an orange banner appears above the editable fields with a description and "Fix Selected" / "Fix All" buttons.
 - **Editable Fields section:**
   - DateTimeOriginal diff view when dirty (grey strikethrough → green bold). When a `dateSource` is available, an orange source badge is shown next to the label: "EXIF" for embedded dates, "CreateDate" for CreateDate fallback, or "File System" for filesystem dates.
@@ -213,7 +213,7 @@ ExifShell/ExifShell/
 
 ## Data Flow
 
-1. **Import:** User drops files → `ContentView.onDrop` resolves URLs → ViewModel filters by extension, deduplicates, immediately appends placeholder `ImageFile` entries to the list → reads metadata in batches of 200 via `loadMetadata(for:)` → updates `operationProgress` and `operationMessage` after each batch → populates all fields including date, description, create/modify/file-modify dates, imageDescription, captionAbstract, subject. For files with no embedded date tags (MPG/MPEG), `dateTimeOriginal` is populated from the filesystem `FileModifyDate` as a last resort, with `dateSource` set to `.fileModifyDate`.
+1. **Import:** User drops files → `ContentView.onDrop` resolves URLs → ViewModel filters by extension, deduplicates, immediately appends placeholder `ImageFile` entries to the list (no thumbnails at import — generated lazily for the selected file only) → reads metadata in batches of 200 via `loadMetadata(for:)`, applying each chunk to its rows progressively (`readFailed` chunks are skipped, not blanked) → updates `operationProgress` and `operationMessage` after each batch → populates all fields including date, description, create/modify/file-modify dates, imageDescription, captionAbstract, subject. For files with no embedded date tags (MPG/MPEG), `dateTimeOriginal` is populated from the filesystem `FileModifyDate` as a last resort, with `dateSource` set to `.fileModifyDate`.
 2. **Edit (single):** User clicks into the DateTimeOriginal or Description `TextField` → edits value → binding writes to the `@Observable` model → `didSet` on the respective field marks file dirty → UI auto-updates.
 3. **Edit (bulk):** User selects multiple files (⌘+click) → bulk edit bars appear → types a value → presses Enter or "Apply" → `applyBulkEdit()` or `applyBulkEditDescription()` sets value on selected files, which calls `invalidateSort()` to trigger a table refresh.
 4. **Review:** Preview panel shows grey (original) → green (proposed) diff for both date and description. Read-only metadata displayed below.

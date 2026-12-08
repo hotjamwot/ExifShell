@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import AVFoundation
+import ImageIO
 import Observation
 
 // ============================================================================
@@ -218,9 +219,16 @@ final class ImageFile: Identifiable, Hashable {
     private(set) var isDirty: Bool = false
 
     /// Thumbnail image for display in the preview panel.
-    /// For images: generated from the file itself.
-    /// For videos: generated from the first frame via AVAssetImageGenerator, or a video icon.
-    let thumbnail: NSImage?
+    /// Generated lazily — only when this file is selected in PreviewPanel —
+    /// never at import time (decoding a thumbnail for every loaded file just
+    /// to preview at most one of them froze import and ballooned memory).
+    var thumbnail: NSImage?
+
+    /// Whether thumbnail generation has been attempted for this file.
+    /// Distinguishes "not loaded yet" (show a loading placeholder) from
+    /// "generation failed" (`thumbnail == nil` after attempt — show the
+    /// photo/film fallback) so failures aren't retried on every selection.
+    var thumbnailAttempted = false
 
     init(
         url: URL,
@@ -237,7 +245,9 @@ final class ImageFile: Identifiable, Hashable {
         self.originalDescription = description
         self.description = description
         self.readOnly = readOnly
-        self.thumbnail = Self.generateThumbnail(for: url, mediaType: mediaType)
+        // NOTE: no thumbnail generation here — thumbnails are lazy (see
+        // `thumbnail`); PreviewPanel requests one for the selected file only.
+        self.thumbnail = nil
     }
 
     /// Marks the file as clean after a successful write.
@@ -255,19 +265,32 @@ final class ImageFile: Identifiable, Hashable {
 
     // MARK: - Thumbnail Generation
 
-    /// Generates a thumbnail for the given file.
-    /// - Images: loaded directly via NSImage.
-    /// - Videos: extracted from the first frame via AVFoundation, falling back
-    ///   to a system video icon if frame extraction fails.
-    private static func generateThumbnail(for url: URL, mediaType: MediaType) -> NSImage? {
+    /// Generates a downscaled thumbnail for the given file. Call ONLY for
+    /// the file currently selected in PreviewPanel (see `loadThumbnail` in
+    /// FileListViewModel) — never at import time for the whole list.
+    /// Preview displays at maxHeight 240, so 720px max dimension covers
+    /// @3x without retaining full-resolution images.
+    /// - Images: ImageIO thumbnail (decode + downscale in one step).
+    /// - Videos: first frame via AVFoundation, capped via `maximumSize`.
+    /// - Returns nil on failure — PreviewPanel shows a photo/film fallback.
+    static func makeThumbnail(for url: URL, mediaType: MediaType) -> NSImage? {
+        let maxPixelSize = 720
         switch mediaType {
         case .image:
+            if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+               let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                   kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                   kCGImageSourceCreateThumbnailWithTransform: true,
+                   kCGImageSourceCreateThumbnailFromImageAlways: true
+               ] as CFDictionary) {
+                return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+            }
             return NSImage(contentsOf: url)
         case .video:
-            // Try to extract the first frame as a thumbnail
             let asset = AVAsset(url: url)
             let generator = AVAssetImageGenerator(asset: asset)
             generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = NSSize(width: maxPixelSize, height: maxPixelSize)
             let time = CMTime(seconds: 0, preferredTimescale: 600)
             if let cgImage = try? generator.copyCGImage(at: time, actualTime: nil) {
                 return NSImage(cgImage: cgImage, size: NSSize(
@@ -275,7 +298,6 @@ final class ImageFile: Identifiable, Hashable {
                     height: cgImage.height
                 ))
             }
-            // Fallback: return nil — PreviewPanel will show a video icon
             return nil
         }
     }

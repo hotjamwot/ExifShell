@@ -266,9 +266,9 @@ Media type is determined from file extension:
 - **Path mapping**: ExifTool's `-v` output is parsed via the regex `'([^']+)'\s*-+>\s*'([^']+)'`. Each mapped new path is validated with `FileManager.default.fileExists(atPath:)` to discard false positives. For files where the regex missed a mapping (the old path no longer exists but wasn't captured), `computeExpectedRenameURL()` calculates the expected destination using in-memory metadata + a per-directory counter.
 - `FileListViewModel.renameAll()` first saves any dirty files, then processes files in **batches of 200** with live determinate progress (`"Renaming (X/Y)..."`), and updates the in-memory URL for each renamed file from the path mapping returned by ExifTool.
 
-### Video Thumbnails
-- `ImageFile.generateThumbnail(for:mediaType:)` extracts the first frame using `AVAssetImageGenerator` for videos.
-- If frame extraction fails, `thumbnail` is `nil` and `PreviewPanel` shows a `film` icon with "Video" text.
+### Thumbnails (lazy)
+- Thumbnails are generated lazily **only for the selected file** — never at import time. `PreviewPanel`'s `.task(id: file.id)` calls `viewModel.loadThumbnailForSelected()`, which runs `ImageFile.makeThumbnail(for:mediaType:)` off-main and assigns the result. Images use ImageIO thumbnailing (decode + downscale, 720px max dimension); videos extract the first frame via `AVAssetImageGenerator` with `maximumSize` capped the same way.
+- `ImageFile.thumbnailAttempted` distinguishes "not loaded yet" (loading placeholder) from "generation failed" (`thumbnail == nil` after an attempt — `PreviewPanel` shows the `film`/`photo` fallback and does not retry on reselection).
 - Duration is parsed from ExifTool's `-Duration` output (handles both string "0:02:30" and numeric seconds).
 
 ### Keyboard Shortcuts

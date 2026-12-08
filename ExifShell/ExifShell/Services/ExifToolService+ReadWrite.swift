@@ -61,6 +61,12 @@ extension ExifToolService {
         /// The correct file extension for the actual content type (e.g. "jpg").
         /// Used to detect suffix mismatches and suggest corrections.
         let fileTypeExtension: String?
+        /// True when this entry is the empty sentinel for a failed read
+        /// (missing tool, empty stdout, or a chunk whose JSON failed to
+        /// decode) rather than a file that genuinely has no tags. Callers
+        /// must NOT apply a `readFailed` entry over existing data — doing
+        /// so blanks real metadata with empty strings on a transient failure.
+        let readFailed: Bool
     }
 
     /// Indicates which ExifTool tag provided the dateTimeOriginal value.
@@ -81,7 +87,8 @@ extension ExifToolService {
             duration: nil, imageWidth: nil, imageHeight: nil,
             fileModifyDate: nil, dateSource: nil,
             cameraMake: nil, cameraModel: nil,
-            fileType: nil, fileTypeExtension: nil
+            fileType: nil, fileTypeExtension: nil,
+            readFailed: true
         )
     }
 
@@ -290,18 +297,18 @@ extension ExifToolService {
     static func readDateTimeOriginal(from urls: [URL]) -> [URL: String?] {
         guard !urls.isEmpty else { return [:] }
         guard missingToolError == nil else {
-            return Dictionary(uniqueKeysWithValues: urls.map { ($0, nil as String?) })
+            return Dictionary(urls.map { ($0, nil as String?) }, uniquingKeysWith: { first, _ in first })
         }
 
         let result = runReadTool(with: ["-json", "-DateTimeOriginal", "-CreateDate", "-QuickTime:CreationDate"] + urls.map(\.path))
         guard !result.stdoutData.isEmpty,
               let json = try? decoder.decode([DateTimeFallbackOutput].self, from: result.stdoutData) else {
-            return Dictionary(uniqueKeysWithValues: urls.map { ($0, nil as String?) })
+            return Dictionary(urls.map { ($0, nil as String?) }, uniquingKeysWith: { first, _ in first })
         }
 
-        let pathLookup: [String: URL] = Dictionary(uniqueKeysWithValues: urls.map {
+        let pathLookup: [String: URL] = Dictionary(urls.map {
             ($0.standardizedFileURL.path, $0)
-        })
+        }, uniquingKeysWith: { first, _ in first })
 
         var results: [URL: String?] = [:]
         for entry in json {
@@ -360,19 +367,19 @@ extension ExifToolService {
     static func readAllMetadata(from urls: [URL]) -> [URL: FileMetadata] {
         guard !urls.isEmpty else { return [:] }
         guard missingToolError == nil else {
-            return Dictionary(uniqueKeysWithValues: urls.map { ($0, emptyMetadata()) })
+            return Dictionary(urls.map { ($0, emptyMetadata()) }, uniquingKeysWith: { first, _ in first })
         }
 
         let result = runReadTool(with: Self.readAllTags + urls.map(\.path))
 
         guard !result.stdoutData.isEmpty,
               let json = try? decoder.decode([FullExifToolOutput].self, from: result.stdoutData) else {
-            return Dictionary(uniqueKeysWithValues: urls.map { ($0, emptyMetadata()) })
+            return Dictionary(urls.map { ($0, emptyMetadata()) }, uniquingKeysWith: { first, _ in first })
         }
 
-        let pathLookup: [String: URL] = Dictionary(uniqueKeysWithValues: urls.map {
+        let pathLookup: [String: URL] = Dictionary(urls.map {
             ($0.standardizedFileURL.path, $0)
-        })
+        }, uniquingKeysWith: { first, _ in first })
 
         var results: [URL: FileMetadata] = [:]
         for entry in json {
@@ -415,7 +422,8 @@ extension ExifToolService {
                 cameraMake: entry.core.cameraMake ?? entry.core.quickTimeMake ?? entry.core.androidMake,
                 cameraModel: entry.core.cameraModel ?? entry.core.quickTimeModel ?? entry.core.androidModel,
                 fileType: entry.core.fileType,
-                fileTypeExtension: entry.core.fileTypeExtension
+                fileTypeExtension: entry.core.fileTypeExtension,
+                readFailed: false
             )
         }
         for url in urls {

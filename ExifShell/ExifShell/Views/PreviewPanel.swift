@@ -90,13 +90,28 @@ struct PreviewPanel: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
 
-                        // Thumbnail
+                        // Thumbnail (lazy — generated only for the selected file; see .task below)
+                        Group {
                         if let image = file.thumbnail {
                             Image(nsImage: image)
                                 .resizable()
                                 .aspectRatio(contentMode: .fit)
                                 .frame(maxHeight: 240)
                                 .cornerRadius(6)
+                        } else if !file.thumbnailAttempted {
+                            // Thumbnail is lazy: generation for this selected
+                            // file is in flight (see .task below).
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(Color(nsColor: .tertiarySystemFill))
+                                .frame(height: 160)
+                                .overlay(
+                                    VStack(spacing: 8) {
+                                        ProgressView()
+                                        Text("Loading preview…")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                )
                         } else if file.mediaType == .video {
                             // Video with no thumbnail fallback
                             RoundedRectangle(cornerRadius: 6)
@@ -121,6 +136,10 @@ struct PreviewPanel: View {
                                         .font(.title2)
                                         .foregroundColor(.secondary)
                                 )
+                        }
+                        }
+                        .task(id: file.id) {
+                            await viewModel.loadThumbnailForSelected()
                         }
 
                         // --- Extension Mismatch Warning ---

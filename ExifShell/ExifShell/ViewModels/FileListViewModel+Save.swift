@@ -54,14 +54,25 @@ extension FileListViewModel {
 
         isSaving = true
 
-        if unwritableFiles.isEmpty {
-            beginOperation(message: "Saving changes...", determinate: false)
-        } else {
-            beginOperation(message: "Saving changes (skipping \(unwritableFiles.count) unwritable file(s))...", determinate: false)
-        }
+        // Determinate progress by FILE across both phases (not by group,
+        // which stalls at 0% for a single huge same-value group, and not
+        // reset between date and description phases).
+        let dateChangedCount = writableFiles.filter { $0.dateTimeOriginal != $0.originalDateTimeOriginal }.count
+        let descChangedCount = writableFiles.filter { $0.description != $0.originalDescription }.count
+        let totalSaveFiles = dateChangedCount + descChangedCount
+        let skipNote = unwritableFiles.isEmpty ? "" : " (skipping \(unwritableFiles.count) unwritable file(s))"
+        beginOperation(
+            message: "Saving changes (\(totalSaveFiles) file(s))\(skipNote)...",
+            determinate: totalSaveFiles > 0
+        )
 
-        let dateGroupResults = await saveDateGroups(from: writableFiles)
-        let descGroupResults = await saveDescriptionGroups(from: writableFiles)
+        let dateGroupResults = await saveDateGroups(from: writableFiles, progressBase: 0, totalFiles: totalSaveFiles)
+        let descGroupResults = await saveDescriptionGroups(
+            from: writableFiles,
+            progressBase: dateGroupResults.changedIDs.count,
+            totalFiles: totalSaveFiles,
+            priorSavedIDs: dateGroupResults.savedIDs
+        )
 
         // Only mark writable files clean — unwritable files (AVI/MPEG) were
         // skipped by the save helpers, so their changes were not persisted.
@@ -79,7 +90,13 @@ extension FileListViewModel {
 
         let totalSuccess = dateGroupResults.successCount + descGroupResults.successCount
         let totalFail = dateGroupResults.failCount + descGroupResults.failCount
-        let lastError = dateGroupResults.errorMessage ?? descGroupResults.errorMessage ?? ""
+        // Full accumulated error log for the copyable detail; status line
+        // shows only its first entry to stay one line.
+        let errorDetail = [dateGroupResults.errorMessage, descGroupResults.errorMessage]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        let lastError = errorDetail.components(separatedBy: "\n").first ?? ""
 
         let aviWarning = unwritableFiles.isEmpty ? "" : " ⚠️ \(unwritableFiles.count) file(s) skipped (ExifTool cannot write AVI/MPEG containers)."
 
@@ -93,10 +110,10 @@ extension FileListViewModel {
             lastErrorDetail = nil
         } else if totalSuccess > 0 {
             finalMessage = "✅ \(totalSuccess) saved, ❌ \(totalFail) failed. Error: \(lastError)\(aviWarning)"
-            lastErrorDetail = lastError
+            lastErrorDetail = errorDetail
         } else {
             finalMessage = "❌ Save failed: \(lastError)\(aviWarning)"
-            lastErrorDetail = lastError
+            lastErrorDetail = errorDetail
         }
 
         isSaving = false
@@ -117,7 +134,7 @@ extension FileListViewModel {
         let errorMessage: String?
     }
 
-    private func saveDateGroups(from dirtyFiles: [ImageFile]) async -> SaveGroupResult {
+    private func saveDateGroups(from dirtyFiles: [ImageFile], progressBase: Int, totalFiles: Int) async -> SaveGroupResult {
         let changedFiles = dirtyFiles.filter { $0.dateTimeOriginal != $0.originalDateTimeOriginal }
         guard !changedFiles.isEmpty else {
             return SaveGroupResult(successCount: 0, failCount: 0, savedIDs: [], changedIDs: [], feedback: nil, errorMessage: nil)
@@ -129,29 +146,42 @@ extension FileListViewModel {
         var failCount = 0
         var savedIDs: Set<ImageFile.ID> = []
         var feedback: SaveFeedback?
-        var lastError: String?
-        var completed = 0
-        let total = groups.count
+        var errors: [String] = []
+        var completedFiles = progressBase
 
+        // Chunk each group at metadataBatchSize: bounds argv size, gives
+        // per-chunk progress (a huge same-value group is one group), and
+        // lets successful chunks mark clean immediately — disk and dirty
+        // state stay in agreement even if a later chunk fails.
         for (value, group) in groups {
-            let urls = group.map(\.url)
-            let result = await runBackground { ExifToolService.writeDateTimeOriginal(value, to: urls) }
-            completed += 1
-            updateOperation(progress: Double(completed) / Double(total), message: "Saving date \(completed) of \(total)...")
+            for chunkFiles in chunked(group) {
+                let urls = chunkFiles.map(\.url)
+                let result = await runBackground { ExifToolService.writeDateTimeOriginal(value, to: urls) }
+                completedFiles += chunkFiles.count
+                updateOperation(
+                    progress: Double(completedFiles) / Double(totalFiles),
+                    message: "Saving date (\(completedFiles)/\(totalFiles) files)..."
+                )
 
-            if result.success {
-                for file in group {
-                    savedIDs.insert(file.id)
-                    feedback = SaveFeedback(
-                        filename: file.filename,
-                        from: file.originalDateTimeOriginal.isEmpty ? "(empty)" : file.originalDateTimeOriginal,
-                        to: file.dateTimeOriginal
-                    )
+                if result.success {
+                    for file in chunkFiles {
+                        savedIDs.insert(file.id)
+                        feedback = SaveFeedback(
+                            filename: file.filename,
+                            from: file.originalDateTimeOriginal.isEmpty ? "(empty)" : file.originalDateTimeOriginal,
+                            to: file.dateTimeOriginal
+                        )
+                    }
+                    successCount += chunkFiles.count
+                    // Clean now only if no description write is also pending
+                    // for this file (the description phase finishes those).
+                    for file in chunkFiles where file.description == file.originalDescription {
+                        file.markClean()
+                    }
+                } else {
+                    failCount += chunkFiles.count
+                    errors.append("Date \(value): \(ExifToolService.parseErrorSummary(result.output)) (\(chunkFiles.count) file(s))")
                 }
-                successCount += group.count
-            } else {
-                failCount += group.count
-                lastError = ExifToolService.parseErrorSummary(result.output)
             }
         }
 
@@ -161,11 +191,16 @@ extension FileListViewModel {
             savedIDs: savedIDs,
             changedIDs: changedIDs,
             feedback: feedback,
-            errorMessage: lastError
+            errorMessage: errors.isEmpty ? nil : errors.joined(separator: "\n")
         )
     }
 
-    private func saveDescriptionGroups(from dirtyFiles: [ImageFile]) async -> SaveGroupResult {
+    private func saveDescriptionGroups(
+        from dirtyFiles: [ImageFile],
+        progressBase: Int,
+        totalFiles: Int,
+        priorSavedIDs: Set<ImageFile.ID>
+    ) async -> SaveGroupResult {
         let changedFiles = dirtyFiles.filter { $0.description != $0.originalDescription }
         guard !changedFiles.isEmpty else {
             return SaveGroupResult(successCount: 0, failCount: 0, savedIDs: [], changedIDs: [], feedback: nil, errorMessage: nil)
@@ -177,29 +212,40 @@ extension FileListViewModel {
         var failCount = 0
         var savedIDs: Set<ImageFile.ID> = []
         var feedback: SaveFeedback?
-        var lastError: String?
-        var completed = 0
-        let total = groups.count
+        var errors: [String] = []
+        var completedFiles = progressBase
 
+        // Chunked at metadataBatchSize — see saveDateGroups for rationale.
         for (value, group) in groups {
-            let urls = group.map(\.url)
-            let result = await runBackground { ExifToolService.writeDescription(value, to: urls) }
-            completed += 1
-            updateOperation(progress: Double(completed) / Double(total), message: "Saving description \(completed) of \(total)...")
+            for chunkFiles in chunked(group) {
+                let urls = chunkFiles.map(\.url)
+                let result = await runBackground { ExifToolService.writeDescription(value, to: urls) }
+                completedFiles += chunkFiles.count
+                updateOperation(
+                    progress: Double(completedFiles) / Double(totalFiles),
+                    message: "Saving description (\(completedFiles)/\(totalFiles) files)..."
+                )
 
-            if result.success {
-                for file in group {
-                    savedIDs.insert(file.id)
-                    feedback = SaveFeedback(
-                        filename: file.filename,
-                        from: file.originalDescription.isEmpty ? "(empty)" : file.originalDescription,
-                        to: file.description
-                    )
+                if result.success {
+                    for file in chunkFiles {
+                        savedIDs.insert(file.id)
+                        feedback = SaveFeedback(
+                            filename: file.filename,
+                            from: file.originalDescription.isEmpty ? "(empty)" : file.originalDescription,
+                            to: file.description
+                        )
+                    }
+                    successCount += chunkFiles.count
+                    // Clean now when the date side is also done: either it
+                    // was saved in the date phase, or it never changed.
+                    for file in chunkFiles
+                    where priorSavedIDs.contains(file.id) || file.dateTimeOriginal == file.originalDateTimeOriginal {
+                        file.markClean()
+                    }
+                } else {
+                    failCount += chunkFiles.count
+                    errors.append("Description \"\(value)\": \(ExifToolService.parseErrorSummary(result.output)) (\(chunkFiles.count) file(s))")
                 }
-                successCount += group.count
-            } else {
-                failCount += group.count
-                lastError = ExifToolService.parseErrorSummary(result.output)
             }
         }
 
@@ -209,7 +255,7 @@ extension FileListViewModel {
             savedIDs: savedIDs,
             changedIDs: changedIDs,
             feedback: feedback,
-            errorMessage: lastError
+            errorMessage: errors.isEmpty ? nil : errors.joined(separator: "\n")
         )
     }
 

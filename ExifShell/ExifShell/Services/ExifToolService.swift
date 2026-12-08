@@ -116,6 +116,46 @@ enum ExifToolService {
         let output: String
     }
 
+    // MARK: - Process Timeout Watchdog
+
+    /// Per-invocation watchdog limits. Generous enough that a legitimately
+    /// slow 200-file batch on a network volume finishes, finite enough that
+    /// a wedged ExifTool (corrupt media, dropped volume) cannot block a
+    /// background task — and with it `isLoading`/`isSaving` — forever.
+    static let readTimeoutSeconds: TimeInterval = 300
+    static let writeTimeoutSeconds: TimeInterval = 600
+
+    /// Thread-safe flag set by the watchdog if it terminates the process.
+    private final class TimeoutMarker: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        var timedOut: Bool {
+            lock.lock(); defer { lock.unlock() }
+            return value
+        }
+        func mark() {
+            lock.lock(); value = true; lock.unlock()
+        }
+    }
+
+    /// Schedules termination of `process` after `seconds` if still running.
+    /// Returns the work item (cancel it once the process exits normally)
+    /// and the marker recording whether the watchdog fired.
+    private static func scheduleTimeout(
+        for process: Process,
+        seconds: TimeInterval
+    ) -> (item: DispatchWorkItem, marker: TimeoutMarker) {
+        let marker = TimeoutMarker()
+        let item = DispatchWorkItem {
+            if process.isRunning {
+                marker.mark()
+                process.terminate()
+            }
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + seconds, execute: item)
+        return (item, marker)
+    }
+
     /// Runs exiftool for a **read** operation (stdout is JSON data).
     /// - Parameter args: Command-line arguments for exiftool.
     /// - Returns: A ReadResult with the raw stdout data. stderr is discarded.
@@ -132,6 +172,7 @@ enum ExifToolService {
 
         do {
             try process.run()
+            let (timeoutItem, timeoutMarker) = scheduleTimeout(for: process, seconds: readTimeoutSeconds)
 
             // Drain stdout on a background queue so the pipe buffer never
             // fills up. Calling waitUntilExit() before reading can deadlock
@@ -148,12 +189,15 @@ enum ExifToolService {
             }
 
             process.waitUntilExit()
+            timeoutItem.cancel()
             group.wait()
 
             // ExifTool can return non-zero exit codes for warnings while
             // still producing valid JSON on stdout. We trust stdout data
             // if it's non-empty, even if exit code indicates a warning.
-            let success = !data.isEmpty || process.terminationStatus == 0
+            // A watchdog termination voids that trust: partial JSON from a
+            // killed process must not be decoded as if complete.
+            let success = !timeoutMarker.timedOut && (!data.isEmpty || process.terminationStatus == 0)
             return ReadResult(success: success, stdoutData: data)
         } catch {
             return ReadResult(success: false, stdoutData: Data())
@@ -183,6 +227,7 @@ enum ExifToolService {
 
         do {
             try process.run()
+            let (timeoutItem, timeoutMarker) = scheduleTimeout(for: process, seconds: writeTimeoutSeconds)
 
             // Drain stdout and stderr on background queues so the pipe
             // buffers never fill up. Calling waitUntilExit() before reading
@@ -207,21 +252,27 @@ enum ExifToolService {
             }
 
             process.waitUntilExit()
+            timeoutItem.cancel()
             group.wait()
 
             let output = String(data: outData, encoding: .utf8) ?? ""
             let errorOutput = String(data: errData, encoding: .utf8) ?? ""
-            let combined = [output, errorOutput]
+            var combined = [output, errorOutput]
                 .filter { !$0.isEmpty }
                 .joined(separator: "\n")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
+            if timeoutMarker.timedOut {
+                let note = "⌛ ExifTool timed out after \(Int(writeTimeoutSeconds))s and was terminated."
+                combined = combined.isEmpty ? note : combined + "\n" + note
+            }
 
             // ExifTool exit codes:
             //   0 = success (no warnings)
             //   1 = minor warnings (with -m flag, most minor errors are demoted to warnings)
             //   2+ = fatal errors
             // All write operations use -m, so treat exit code 1 as success.
-            let success = process.terminationStatus <= 1
+            // A watchdog termination is always failure, whatever the status.
+            let success = !timeoutMarker.timedOut && process.terminationStatus <= 1
             return WriteResult(success: success, output: combined)
         } catch {
             return WriteResult(success: false, output: error.localizedDescription)

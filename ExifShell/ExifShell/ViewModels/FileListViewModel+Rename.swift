@@ -93,18 +93,19 @@ extension FileListViewModel {
                 }
             }
 
-            if result.success {
-                let mappingCount = result.pathMapping.count
-                totalRenamed += mappingCount
-
-                // Update in-memory URL for each successfully renamed file
-                for file in files {
-                    if let newPath = result.pathMapping[file.url.path] {
-                        let newURL = URL(fileURLWithPath: newPath)
-                        file.updateURL(newURL)
-                    }
+            // Apply the validated mapping regardless of chunk success:
+            // ExifTool may already have renamed some files on disk before a
+            // later pass failed. Discarding the mapping would leave
+            // in-memory URLs pointing at paths that no longer exist.
+            totalRenamed += result.pathMapping.count
+            for file in files {
+                if let newPath = result.pathMapping[file.url.path] {
+                    let newURL = URL(fileURLWithPath: newPath)
+                    file.updateURL(newURL)
                 }
-            } else {
+            }
+
+            if !result.success {
                 allSucceeded = false
                 lastError = ExifToolService.parseErrorSummary(result.output)
                 break

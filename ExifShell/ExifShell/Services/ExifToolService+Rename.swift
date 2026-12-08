@@ -134,9 +134,9 @@ extension ExifToolService {
         }
 
         // Build a path-keyed lookup from inputs
-        let pathLookup: [String: RenameInput] = Dictionary(uniqueKeysWithValues: inputs.map {
+        let pathLookup: [String: RenameInput] = Dictionary(inputs.map {
             ($0.url.standardizedFileURL.path, $0)
-        })
+        }, uniquingKeysWith: { first, _ in first })
 
         var grouped: [DateTagCategory: [RenameInput]] = [:]
 
@@ -279,6 +279,10 @@ extension ExifToolService {
         )
 
         let passResult = runWriteTool(with: ["-v", "-m", expr] + dateFmt + fileArgs)
+        progressHandler?(
+            Double(passIndex) / Double(max(totalPasses, 1)),
+            "Finished renaming pass \(passIndex)/\(totalPasses) (\(label))..."
+        )
         let passRenamed = Self.parseRenamedPaths(from: passResult.output)
 
         // Validate: every claimed new path must actually exist on disk.

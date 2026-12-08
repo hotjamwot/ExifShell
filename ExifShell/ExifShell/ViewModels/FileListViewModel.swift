@@ -185,6 +185,12 @@ class FileListViewModel {
     }
     var selectedFiles: [ImageFile] = []
     var isLoading = false
+
+    /// Incremented by `clearAll()` to invalidate in-flight metadata loads.
+    /// Background import chunks compare against the generation they started
+    /// with and stop applying results once it has moved on, so clearing the
+    /// list mid-load can't resurrect stale rows or a stale "Loaded" message.
+    private var loadGeneration = 0
     var statusMessage: String?
     var operationMessage: String?
     var operationProgress: Double?
@@ -312,9 +318,14 @@ class FileListViewModel {
             return
         }
 
+        // Dedupe within the drop itself (order-preserving), not just against
+        // already-loaded files — duplicate URLs downstream trap in
+        // Dictionary construction and would double-append placeholders.
+        var seenURLs = Set<URL>()
+        let uniqueURLs = supportedURLs.filter { seenURLs.insert($0).inserted }
         let existingURLs = Set(files.map(\.url))
-        let newURLs = supportedURLs.filter { !existingURLs.contains($0) }
-        let reloadURLs = Array(Set(supportedURLs.filter { existingURLs.contains($0) }))
+        let newURLs = uniqueURLs.filter { !existingURLs.contains($0) }
+        let reloadURLs = uniqueURLs.filter { existingURLs.contains($0) }
         guard !newURLs.isEmpty || !reloadURLs.isEmpty else {
             statusMessage = "No supported files found in drop."
             return
@@ -333,6 +344,14 @@ class FileListViewModel {
             )
         }
         files.append(contentsOf: placeholders)
+        let generation = loadGeneration
+        let placeholdersByURL: [URL: ImageFile] = Dictionary(
+            placeholders.map { ($0.url, $0) }, uniquingKeysWith: { first, _ in first }
+        )
+        let reloadByURL: [URL: ImageFile] = Dictionary(
+            files.filter { reloadURLs.contains($0.url) }.map { ($0.url, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
 
         Task {
             // If ExifTool is unavailable, surface a helpful status message so users
@@ -345,11 +364,19 @@ class FileListViewModel {
                 return
             }
 
-            let newMetadata = await loadMetadata(for: newURLs)
-            let reloadMetadata = await loadMetadata(for: reloadURLs)
-
-            applyMetadata(newMetadata, to: placeholders)
-            applyMetadata(reloadMetadata, to: files.filter { reloadURLs.contains($0.url) })
+            // Progressive apply: each chunk's metadata lands on its rows as
+            // soon as it is read, instead of all values popping in at the end.
+            let newResult = await loadMetadata(for: newURLs, generation: generation) { chunk in
+                guard generation == self.loadGeneration else { return }
+                self.applyMetadata(chunk, to: chunk.keys.compactMap { placeholdersByURL[$0] })
+            }
+            guard generation == loadGeneration else { return }
+            let reloadResult = await loadMetadata(for: reloadURLs, generation: generation) { chunk in
+                guard generation == self.loadGeneration else { return }
+                self.applyMetadata(chunk, to: chunk.keys.compactMap { reloadByURL[$0] })
+            }
+            guard generation == loadGeneration else { return }
+            let failedCount = newResult.failedCount + reloadResult.failedCount
 
             isLoading = false
             let successMessage: String
@@ -361,21 +388,41 @@ class FileListViewModel {
             default:
                 successMessage = "Loaded \(newURLs.count) new file(s) and refreshed metadata for \(reloadURLs.count) existing file(s)."
             }
-            endOperation(successMessage: successMessage)
+            if failedCount > 0 {
+                endOperation(successMessage: successMessage + " ⚠️ \(failedCount) file(s) could not be read (metadata left blank/unchanged).")
+            } else {
+                endOperation(successMessage: successMessage)
+            }
         }
     }
 
     func importFolder(_ url: URL) {
-        let enumerator = FileManager.default.enumerator(
-            at: url,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        )
-        var urls: [URL] = []
-        while let fileURL = enumerator?.nextObject() as? URL {
-            if ExifToolService.isSupportedFile(fileURL) { urls.append(fileURL) }
+        // Scan off the main actor: enumerating a large/network folder
+        // synchronously froze the UI before the loading overlay could appear.
+        let generation = loadGeneration
+        isLoading = true
+        beginOperation(message: "Scanning folder…", determinate: false)
+        Task {
+            let urls = await runBackground { () -> [URL] in
+                let enumerator = FileManager.default.enumerator(
+                    at: url,
+                    includingPropertiesForKeys: nil,
+                    options: [.skipsHiddenFiles]
+                )
+                var found: [URL] = []
+                while let fileURL = enumerator?.nextObject() as? URL {
+                    if ExifToolService.isSupportedFile(fileURL) { found.append(fileURL) }
+                }
+                return found
+            }
+            guard generation == loadGeneration else { return }
+            guard !urls.isEmpty else {
+                isLoading = false
+                endOperation(successMessage: "No supported files found in folder.")
+                return
+            }
+            importFiles(urls)
         }
-        importFiles(urls)
     }
 
     private let metadataBatchSize = 200
@@ -392,15 +439,30 @@ class FileListViewModel {
         }
     }
 
-    private func loadMetadata(for urls: [URL]) async -> [URL: ExifToolService.FileMetadata] {
+    /// Reads metadata in chunks of `metadataBatchSize`, invoking `onChunk`
+    /// with each chunk's results as soon as it is decoded (progressive apply).
+    /// Returns the merged dictionary plus the number of files whose read
+    /// failed (`readFailed` entries — failed chunks must not blank real data).
+    /// When `generation` is provided and `loadGeneration` moves on (clearAll
+    /// mid-load), stops reading further chunks and returns what it has.
+    private func loadMetadata(
+        for urls: [URL],
+        generation: Int? = nil,
+        onChunk: (([URL: ExifToolService.FileMetadata]) -> Void)? = nil
+    ) async -> (metadata: [URL: ExifToolService.FileMetadata], failedCount: Int) {
         var merged: [URL: ExifToolService.FileMetadata] = [:]
+        var failedCount = 0
         let chunks = chunked(urls)
 
         for (index, chunk) in chunks.enumerated() {
+            if let generation, generation != loadGeneration { break }
             let batchMetadata = await runBackground { ExifToolService.readAllMetadata(from: chunk) }
             for (url, metadata) in batchMetadata {
                 merged[url] = metadata
             }
+            failedCount += batchMetadata.values.filter(\.readFailed).count
+            onChunk?(batchMetadata)
+            if let generation, generation != loadGeneration { break }
             let loadedCount = min((index + 1) * metadataBatchSize, urls.count)
             updateOperation(
                 progress: Double(index + 1) / Double(chunks.count),
@@ -408,13 +470,16 @@ class FileListViewModel {
             )
         }
 
-        return merged
+        return (merged, failedCount)
     }
 
     /// Applies a metadata dictionary to the given file instances, marking them clean.
     private func applyMetadata(_ metadata: [URL: ExifToolService.FileMetadata], to files: [ImageFile]) {
         for file in files {
-            if let m = metadata[file.url] {
+            // Skip readFailed sentinels: a failed chunk must leave existing
+            // values (and dirty state) untouched rather than blanking rows
+            // with empty strings and marking them clean.
+            if let m = metadata[file.url], !m.readFailed {
                 file.dateTimeOriginal = m.dateTimeOriginal ?? ""
                 // For HEIC/HEIF files, the description lives in XMP-dc:Description
                 // rather than the EXIF Description tag. Fall back to it when
@@ -446,10 +511,33 @@ class FileListViewModel {
                 readOnly.actualFileType = m.fileType
                 readOnly.actualFileExtension = m.fileTypeExtension
                 file.readOnly = readOnly
+                file.markClean()
             }
-            file.markClean()
         }
         invalidateSort()
+    }
+
+    /// Lazily generates the preview thumbnail for a single selected file.
+    /// Called by PreviewPanel when the selection changes; never at import
+    /// time. Generation runs off-main; the result is assigned only if the
+    /// file's URL is unchanged (it may have been renamed meanwhile).
+    /// Convenience entry point for PreviewPanel's `.task`: loads the
+    /// thumbnail for whatever is selected when the task runs (avoids
+    /// capturing the non-Sendable `ImageFile` in the task closure).
+    func loadThumbnailForSelected() async {
+        guard let file = selectedFile else { return }
+        await loadThumbnail(for: file)
+    }
+
+    func loadThumbnail(for file: ImageFile) async {
+        guard !file.thumbnailAttempted else { return }
+        file.thumbnailAttempted = true
+        let url = file.url
+        let mediaType = file.mediaType
+        let image = await runBackground { ImageFile.makeThumbnail(for: url, mediaType: mediaType) }
+        if file.url == url {
+            file.thumbnail = image
+        }
     }
 
     // MARK: - Remove / Clear
@@ -471,6 +559,10 @@ class FileListViewModel {
 
     /// Removes all loaded files and resets state.
     func clearAll() {
+        // Invalidate any in-flight metadata load so its late results cannot
+        // resurrect rows or an operation message after the clear.
+        loadGeneration &+= 1
+        isLoading = false
         files.removeAll()
         selectedFile = nil
         selectedFiles = []
@@ -881,10 +973,13 @@ class FileListViewModel {
 
         // Re-read metadata so display is refreshed with sanitised values
         let allURLs = writableTargets.map(\.url)
-        let freshMetadata = await loadMetadata(for: allURLs)
-        applyMetadata(freshMetadata, to: writableTargets)
+        let freshRead = await loadMetadata(for: allURLs)
+        applyMetadata(freshRead.metadata, to: writableTargets)
 
-        let suffix = skippedCount > 0 ? " ⚠️ \(skippedCount) file(s) skipped (unwritable format)." : ""
+        let readSuffix = freshRead.failedCount > 0
+            ? " ⚠️ \(freshRead.failedCount) file(s) could not be re-read."
+            : ""
+        let suffix = (skippedCount > 0 ? " ⚠️ \(skippedCount) file(s) skipped (unwritable format)." : "") + readSuffix
 
         if allSucceeded {
             endOperation(successMessage: "✅ Sanitised \(writableTargets.count) file(s).\(suffix)")
